@@ -9,6 +9,11 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.IntentFilter;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.media.tv.TvContract;
@@ -46,16 +51,53 @@ public final class HdmiOverlayService extends Service {
     private volatile String launchParams = "";
     private boolean pageLoaded;
     private int currentPort = -1;
+    private static final String ACTION_STOP = "com.gametranslator.tv.STOP_OVERLAY";
+    private boolean stopping;
+    private boolean receiverRegistered;
+    private boolean hadWindowFocus;
+    private long hdmiGraceUntil;
+    private final Runnable checkFocus = () -> {
+        if (!stopping && hadWindowFocus && webView != null && !webView.hasWindowFocus()) {
+            stopOverlay("window focus lost");
+        }
+    };
+    private final BroadcastReceiver exitReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
+            String reason = intent.getStringExtra("reason");
+            if (Intent.ACTION_SCREEN_OFF.equals(action) ||
+                (Intent.ACTION_CLOSE_SYSTEM_DIALOGS.equals(action) &&
+                 ("homekey".equals(reason) || "recentapps".equals(reason)))) {
+                stopOverlay("system exit: " + action + "/" + reason);
+            }
+        }
+    };
 
     @Override
     public void onCreate() {
         super.onCreate();
         startPersistentNotification();
-        createTransparentWindow();
+        try {
+            if (!Settings.canDrawOverlays(this)) { stopOverlay("permission revoked"); return; }
+            createTransparentWindow();
+            IntentFilter filter = new IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(exitReceiver, filter, Context.RECEIVER_EXPORTED);
+            else registerReceiver(exitReceiver, filter);
+            receiverRegistered = true;
+        } catch (RuntimeException error) {
+            Log.e(TAG, "Cannot start overlay", error);
+            stopOverlay("startup failed");
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (stopping || webView == null) return START_NOT_STICKY;
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stopOverlay("notification stop");
+            return START_NOT_STICKY;
+        }
         if (intent != null && intent.hasExtra("params")) {
             String params = intent.getStringExtra("params");
             if (params != null && !params.isEmpty()) {
@@ -68,7 +110,7 @@ public final class HdmiOverlayService extends Service {
             webView.loadUrl("file:///android_asset/tv/index.html");
             webView.requestFocus();
         }
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     private void startPersistentNotification() {
@@ -84,6 +126,8 @@ public final class HdmiOverlayService extends Service {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
         PendingIntent pending = PendingIntent.getActivity(this, 0, back, flags);
+        Intent stop = new Intent(this, HdmiOverlayService.class).setAction(ACTION_STOP);
+        PendingIntent stopPending = PendingIntent.getService(this, 1, stop, flags);
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
             ? new Notification.Builder(this, CHANNEL)
             : new Notification.Builder(this);
@@ -92,6 +136,7 @@ public final class HdmiOverlayService extends Service {
             .setContentTitle("GameTranslator")
             .setContentText("HDMI subtitles — direct HDMI picture")
             .setContentIntent(pending)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop subtitles", stopPending)
             .setOngoing(true)
             .build();
         startForeground(1701, notification);
@@ -100,6 +145,16 @@ public final class HdmiOverlayService extends Service {
     private void createTransparentWindow() {
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         webView = new WebView(this) {
+            @Override public void onWindowFocusChanged(boolean hasFocus) {
+                super.onWindowFocusChanged(hasFocus);
+                if (stopping) return;
+                ui.removeCallbacks(checkFocus);
+                if (hasFocus) { hadWindowFocus = true; return; }
+                if (hadWindowFocus) {
+                    long delay = Math.max(900L, hdmiGraceUntil - SystemClock.uptimeMillis() + 300L);
+                    ui.postDelayed(checkFocus, delay);
+                }
+            }
             @Override
             public boolean dispatchKeyEvent(KeyEvent event) {
                 int code = pageKey(event.getKeyCode());
@@ -162,7 +217,7 @@ public final class HdmiOverlayService extends Service {
 
     private void evaluate(String js) {
         ui.post(() -> {
-            if (webView != null) webView.evaluateJavascript(js, null);
+            if (!stopping && webView != null) webView.evaluateJavascript(js, null);
         });
     }
 
@@ -212,6 +267,7 @@ public final class HdmiOverlayService extends Service {
                 TvContract.buildChannelUriForPassthroughInput(inputId));
             openTv.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             // Intent is delegated to the vendor's native TV input application.
+            hdmiGraceUntil = SystemClock.uptimeMillis() + 3000L;
             startActivity(openTv);
             status("ready");
         } catch (Exception e) {
@@ -231,7 +287,7 @@ public final class HdmiOverlayService extends Service {
         @JavascriptInterface
         public void showHdmi(int port) {
             ui.post(() -> {
-                if (currentPort == port) return;
+                if (stopping || currentPort == port) return;
                 currentPort = port;
                 openNativeHdmi(port);
             });
@@ -269,18 +325,41 @@ public final class HdmiOverlayService extends Service {
 
         @JavascriptInterface
         public void exit() {
-            ui.post(HdmiOverlayService.this::stopSelf);
+            ui.post(() -> stopOverlay("Back / exit"));
         }
     }
 
-    @Override
-    public void onDestroy() {
-        if (webView != null) {
-            try { windowManager.removeViewImmediate(webView); }
-            catch (Exception ignored) {}
-            webView.destroy();
-            webView = null;
+    private void stopOverlay(String reason) {
+        if (stopping) return;
+        Log.i(TAG, "Stopping overlay: " + reason);
+        stopping = true;
+        releaseOverlay();
+        stopSelf();
+    }
+
+    private void releaseOverlay() {
+        ui.removeCallbacksAndMessages(null);
+        if (receiverRegistered) {
+            receiverRegistered = false;
+            try { unregisterReceiver(exitReceiver); } catch (IllegalArgumentException ignored) {}
         }
+        WebView view = webView;
+        webView = null;
+        if (view != null) {
+            try { windowManager.removeViewImmediate(view); }
+            catch (RuntimeException error) { Log.w(TAG, "Overlay already detached", error); }
+            try {
+                view.stopLoading();
+                view.removeJavascriptInterface("AndroidTV");
+                view.destroy();
+            } catch (RuntimeException error) { Log.w(TAG, "WebView cleanup", error); }
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE);
+    }
+
+    @Override public void onDestroy() {
+        stopping = true;
+        releaseOverlay();
         super.onDestroy();
     }
 
