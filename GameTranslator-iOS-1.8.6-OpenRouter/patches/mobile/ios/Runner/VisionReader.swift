@@ -151,6 +151,9 @@ final class VisionReader: FrameReader {
       built.onShown = { [weak self] source, translation, origin, replaces in
         // Önceki satırın düzeltilmiş hâliyse geçmişte yeni satır açılmaz, sonuncusu güncellenir.
         Engine.history.record(source: source, text: translation, engine: origin, replacesLast: replaces)
+        if s.engine == "openrouter" && origin != "openrouter" {
+          self?.engine.log(1, "OpenRouter fallback/source: \(origin)")
+        }
         self?.noteShown(source)
       }
       built.onPair = { source, translation in
